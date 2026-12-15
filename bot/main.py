@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from pathlib import Path
 from telegram import Update
@@ -8,6 +9,7 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+from tornado.web import RequestHandler
 from bot.config import (
     BOT_TOKEN,
     CLAIM_SECRET,
@@ -25,25 +27,44 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 STATE_FILE = Path("recipient_id.txt")
+_CACHED_RECIPIENT_ID: str = ""
+
+
+class HealthHandler(RequestHandler):
+    def get(self) -> None:
+        self.set_status(200)
+        self.write("OK")
 
 
 def get_recipient_id() -> str:
+    global _CACHED_RECIPIENT_ID
     if TARGET_CHAT_ID:
-        return TARGET_CHAT_ID
+        _CACHED_RECIPIENT_ID = TARGET_CHAT_ID
+        return _CACHED_RECIPIENT_ID
+    if _CACHED_RECIPIENT_ID:
+        return _CACHED_RECIPIENT_ID
     if STATE_FILE.exists():
-        return STATE_FILE.read_text(encoding="utf-8").strip()
+        saved = STATE_FILE.read_text(encoding="utf-8").strip()
+        if saved:
+            _CACHED_RECIPIENT_ID = saved
+            return _CACHED_RECIPIENT_ID
     return ""
 
 
 def save_recipient_id(chat_id: int) -> None:
-    STATE_FILE.write_text(str(chat_id), encoding="utf-8")
+    global _CACHED_RECIPIENT_ID
+    _CACHED_RECIPIENT_ID = str(chat_id)
+    try:
+        STATE_FILE.write_text(_CACHED_RECIPIENT_ID, encoding="utf-8")
+    except OSError as exc:
+        logger.warning("Could not write recipient state file: %s", exc)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_chat:
         return
 
-    # Check if your friend clicked the special claim link: /start <CLAIM_SECRET>
+    # Assign receiver only when joining via the claim_secret code link
     if context.args and context.args[0] == CLAIM_SECRET:
         save_recipient_id(update.effective_chat.id)
         await update.message.reply_text(
@@ -101,6 +122,14 @@ def build_app() -> Application:
     return app
 
 
+async def _attach_health_route(app: Application) -> None:
+    # PTB's WebhookServer exposes `.web_app` (a Tornado Application) once initialized
+    server = getattr(app.updater, "_server", None)
+    web_app = getattr(server, "web_app", None)
+    if web_app is not None:
+        web_app.add_handlers(r".*", [(r"/", HealthHandler)])
+
+
 def main() -> None:
     app = build_app()
     webhook_path = "telegram"
@@ -108,6 +137,12 @@ def main() -> None:
     if RENDER_EXTERNAL_URL:
         webhook_url = f"{RENDER_EXTERNAL_URL}/{webhook_path}"
         logger.info("Starting webhook server on 0.0.0.0:%s -> %s", PORT, webhook_url)
+
+        async def post_init(application: Application) -> None:
+            await asyncio.sleep(0.2)
+            await _attach_health_route(application)
+
+        app.post_init = post_init
         app.run_webhook(
             listen="0.0.0.0",
             port=PORT,
